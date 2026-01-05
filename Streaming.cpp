@@ -151,21 +151,17 @@ SoapySDR::Stream *SoapyLoopback::setupStream(
     if (format == SOAPY_SDR_CF32)
     {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CF32.");
-        //rxFormat = RTL_RX_FORMAT_FLOAT32;
     }
     else if (format == SOAPY_SDR_CS12)
     {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CS12.");
-        //rxFormat = RTL_RX_FORMAT_INT16;
     }
     else if (format == SOAPY_SDR_CS16)
     {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CS16.");
-        //rxFormat = RTL_RX_FORMAT_INT16;
     }
     else if (format == SOAPY_SDR_CS8) {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CS8.");
-        //rxFormat = RTL_RX_FORMAT_INT8;
     }
     else
     {
@@ -174,7 +170,8 @@ SoapySDR::Stream *SoapyLoopback::setupStream(
                         + "' -- Only CS8, CS16 and CF32 are supported by SoapyLoopback module.");
     }
 
-    bufferLength = DEFAULT_BUFFER_LENGTH;
+    // Parse buffer configuration
+    size_t localBufferLength = DEFAULT_BUFFER_LENGTH;
     if (args.count("bufflen") != 0)
     {
         try
@@ -182,14 +179,13 @@ SoapySDR::Stream *SoapyLoopback::setupStream(
             int bufferLength_in = std::stoi(args.at("bufflen"));
             if (bufferLength_in > 0)
             {
-                bufferLength = bufferLength_in;
+                localBufferLength = bufferLength_in;
             }
         }
         catch (const std::invalid_argument &){}
     }
-    SoapySDR_logf(SOAPY_SDR_DEBUG, "RTL-SDR Using buffer length %d", bufferLength);
 
-    numBuffers = DEFAULT_NUM_BUFFERS;
+    size_t localNumBuffers = DEFAULT_NUM_BUFFERS;
     if (args.count("buffers") != 0)
     {
         try
@@ -197,49 +193,74 @@ SoapySDR::Stream *SoapyLoopback::setupStream(
             int numBuffers_in = std::stoi(args.at("buffers"));
             if (numBuffers_in > 0)
             {
-                numBuffers = numBuffers_in;
+                localNumBuffers = numBuffers_in;
             }
         }
         catch (const std::invalid_argument &){}
     }
-    SoapySDR_logf(SOAPY_SDR_DEBUG, "RTL-SDR Using %d buffers", numBuffers);
 
-    asyncBuffs = 0;
-    if (args.count("asyncBuffs") != 0)
+    SoapySDR_logf(SOAPY_SDR_DEBUG, "Loopback setupStream: direction=%s, buffer length %zu, %zu buffers",
+        direction == SOAPY_SDR_RX ? "RX" : "TX", localBufferLength, localNumBuffers);
+
+    // Only initialize buffers if they haven't been set up yet
+    // (multiple setupStream calls should not reset state)
+    if (_buffs.empty())
     {
-        try
+        bufferLength = localBufferLength;
+        numBuffers = localNumBuffers;
+
+        asyncBuffs = 0;
+        if (args.count("asyncBuffs") != 0)
         {
-            int asyncBuffs_in = std::stoi(args.at("asyncBuffs"));
-            if (asyncBuffs_in > 0)
+            try
             {
-                asyncBuffs = asyncBuffs_in;
+                int asyncBuffs_in = std::stoi(args.at("asyncBuffs"));
+                if (asyncBuffs_in > 0)
+                {
+                    asyncBuffs = asyncBuffs_in;
+                }
             }
+            catch (const std::invalid_argument &){}
         }
-        catch (const std::invalid_argument &){}
+
+        // Initialize RX fifo
+        _buf_tail = 0;
+        _buf_count = 0;
+        _buf_head = 0;
+
+        // Allocate RX buffers
+        _buffs.resize(numBuffers);
+        for (auto &buff : _buffs) buff.data.reserve(bufferLength);
+        for (auto &buff : _buffs) buff.data.resize(bufferLength);
+
+        SoapySDR_logf(SOAPY_SDR_DEBUG, "Loopback: RX buffers allocated (%zu buffers, %zu bytes each)", numBuffers, bufferLength);
     }
-    //if (tunerType == RTLSDR_TUNER_E4000) {
-    //    IFGain[0] = 6;
-    //    IFGain[1] = 9;
-    //    IFGain[2] = 3;
-    //    IFGain[3] = 2;
-    //    IFGain[4] = 3;
-    //    IFGain[5] = 3;
-    //} else {
-    //    for (int i = 0; i < 6; i++) {
-    //        IFGain[i] = 0;
-    //    }
-    //}
-    //tunerGain = rtlsdr_get_tuner_gain(dev) / 10.0;
 
-    //clear async fifo counts
-    _buf_tail = 0;
-    _buf_count = 0;
-    _buf_head = 0;
+    if (_loopback_buffs.empty())
+    {
+        // For CF32 format, each sample is 8 bytes (2 * sizeof(float))
+        // The MTU is in samples, so we need bufferLength/2 * 8 = bufferLength * 4 bytes
+        // Use 4x the configured buffer length to be safe for any format
+        _txBufferLength = localBufferLength * 4;
+        _txNumBuffers = localNumBuffers;
 
-    //allocate buffers
-    _buffs.resize(numBuffers);
-    for (auto &buff : _buffs) buff.data.reserve(bufferLength);
-    for (auto &buff : _buffs) buff.data.resize(bufferLength);
+        // Initialize loopback ring buffer (TX -> RX path)
+        _loopback_head = 0;
+        _loopback_tail = 0;
+        _loopback_count = 0;
+        _loopback_overflow = false;
+
+        // Allocate loopback buffers
+        _loopback_buffs.resize(_txNumBuffers);
+        for (auto &buff : _loopback_buffs) buff.data.reserve(_txBufferLength);
+        for (auto &buff : _loopback_buffs) buff.data.resize(_txBufferLength);
+
+        SoapySDR_logf(SOAPY_SDR_DEBUG, "Loopback: TX loopback buffers allocated (%zu buffers, %zu bytes each)", _txNumBuffers, _txBufferLength);
+    }
+
+    // Enable loopback mode and TX immediately
+    _loopbackEnabled = true;
+    _txActive = true;
 
     return (SoapySDR::Stream *) this;
 }
@@ -262,14 +283,23 @@ int SoapyLoopback::activateStream(
         const size_t numElems)
 {
     if (flags != 0) return SOAPY_SDR_NOT_SUPPORTED;
+
+    // Note: We can't easily distinguish RX vs TX stream here since we return
+    // the same pointer. We'll handle both cases.
+
+    // RX activation
     resetBuffer = true;
     bufferedElems = 0;
 
-    //start the async thread
+    //start the async thread (for synthetic data when loopback not enabled)
     if (not _rx_async_thread.joinable())
     {
         _rx_async_thread = std::thread(&SoapyLoopback::rx_async_operation, this);
     }
+
+    // TX activation - enable loopback mode so RX reads from loopback buffer
+    _txActive = true;
+    _loopbackEnabled = true;
 
     return 0;
 }
@@ -277,6 +307,11 @@ int SoapyLoopback::activateStream(
 int SoapyLoopback::deactivateStream(SoapySDR::Stream *stream, const int flags, const long long timeNs)
 {
     if (flags != 0) return SOAPY_SDR_NOT_SUPPORTED;
+
+    // Deactivate TX
+    _txActive = false;
+
+    // Deactivate RX
     if (_rx_async_thread.joinable())
     {
         _rx_async_thread.join();
@@ -319,9 +354,16 @@ int SoapyLoopback::readStream(
 
     size_t returnedElems = std::min(bufferedElems, numElems);
 
+    // Determine bytes per sample based on loopback mode
+    // In loopback mode we use CF32 (8 bytes), otherwise CS8 (2 bytes)
+    const size_t bytesPerSample = _loopbackEnabled ? 8 : BYTES_PER_SAMPLE;
+
+    // Copy data to user's buffer
+    std::memcpy(buff0, _currentBuff, returnedElems * bytesPerSample);
+
     //bump variables for next call into readStream
     bufferedElems -= returnedElems;
-    _currentBuff += returnedElems*BYTES_PER_SAMPLE;
+    _currentBuff += returnedElems * bytesPerSample;
     bufTicks += returnedElems; //for the next call to readStream if there is a remainder
 
     //return number of elements written to buff0
@@ -353,6 +395,45 @@ int SoapyLoopback::acquireReadBuffer(
     long long &timeNs,
     const long timeoutUs)
 {
+    // When loopback is enabled, read from the loopback buffer (TX -> RX)
+    if (_loopbackEnabled)
+    {
+        // Handle loopback overflow
+        if (_loopback_overflow)
+        {
+            _loopback_head = (_loopback_head + _loopback_count.exchange(0)) % _txNumBuffers;
+            _loopback_overflow = false;
+            SoapySDR::log(SOAPY_SDR_SSI, "O");
+            return SOAPY_SDR_OVERFLOW;
+        }
+
+        // Wait for loopback data if none available
+        if (_loopback_count == 0)
+        {
+            std::unique_lock<std::mutex> lock(_loopback_mutex);
+            _loopback_cond.wait_for(lock, std::chrono::microseconds(timeoutUs),
+                [this]{ return _loopback_count != 0; });
+            if (_loopback_count == 0) return SOAPY_SDR_TIMEOUT;
+        }
+
+        // Extract from loopback buffer
+        handle = _loopback_head;
+        _loopback_head = (_loopback_head + 1) % _txNumBuffers;
+
+        auto &lbuff = _loopback_buffs[handle];
+        bufTicks = lbuff.tick;
+        timeNs = SoapySDR::ticksToTimeNs(lbuff.tick, sampleRate);
+        buffs[0] = (void *)lbuff.data.data();
+        flags = SOAPY_SDR_HAS_TIME;
+
+        // CF32 format: 8 bytes per complex sample
+        const size_t bytesPerSample = 8;
+        size_t numElems = lbuff.data.size() / bytesPerSample;
+        _loopback_count--;
+        return numElems;
+    }
+
+    // Original behavior: read from synthetic RX buffer
     //reset is issued by various settings
     //to drain old data out of the queue
     if (resetBuffer)
@@ -399,4 +480,67 @@ void SoapyLoopback::releaseReadBuffer(
 {
     //TODO this wont handle out of order releases
     _buf_count--;
+}
+
+/*******************************************************************
+ * TX Stream API - writeStream
+ ******************************************************************/
+
+int SoapyLoopback::writeStream(
+        SoapySDR::Stream *stream,
+        const void * const *buffs,
+        const size_t numElems,
+        int &flags,
+        const long long timeNs,
+        const long timeoutUs)
+{
+    if (!_txActive)
+    {
+        SoapySDR_log(SOAPY_SDR_ERROR, "writeStream: TX not active");
+        return SOAPY_SDR_STREAM_ERROR;
+    }
+
+    if (buffs == nullptr || buffs[0] == nullptr)
+    {
+        SoapySDR_log(SOAPY_SDR_ERROR, "writeStream: null buffer pointer");
+        return SOAPY_SDR_STREAM_ERROR;
+    }
+
+    // For loopback, we pass through the raw bytes regardless of format.
+    // Assume CF32 format (8 bytes per complex sample) which is what Julia uses.
+    // TODO: Track format from setupStream and use correct bytes per sample.
+    const size_t bytesPerSample = 8;  // CF32: 2 * sizeof(float)
+    const size_t numBytes = numElems * bytesPerSample;
+
+    // Get input buffer
+    const char *input = (const char *)buffs[0];
+
+    // Check for overflow condition
+    if (_loopback_count >= _txNumBuffers)
+    {
+        _loopback_overflow = true;
+        SoapySDR::log(SOAPY_SDR_SSI, "U");  // Underflow on TX side means overflow on loopback
+        return SOAPY_SDR_OVERFLOW;
+    }
+
+    // Get the current tick for timestamps
+    unsigned long long tick = ticks.fetch_add(numElems);
+
+    // Copy data into loopback ring buffer
+    {
+        std::lock_guard<std::mutex> lock(_loopback_mutex);
+
+        auto &buff = _loopback_buffs[_loopback_tail];
+        buff.tick = tick;
+        buff.data.resize(numBytes);
+        std::memcpy(buff.data.data(), input, numBytes);
+
+        // Increment tail pointer
+        _loopback_tail = (_loopback_tail + 1) % _txNumBuffers;
+        _loopback_count++;
+    }
+
+    // Notify any waiting readers
+    _loopback_cond.notify_one();
+    return numElems;
 }
