@@ -147,27 +147,45 @@ SoapySDR::Stream *SoapyLoopback::setupStream(
         throw std::runtime_error("setupStream invalid channel selection");
     }
 
-    //check the format
+    //check the format and determine bytes per sample
+    size_t bytesPerSample = 0;
     if (format == SOAPY_SDR_CF32)
     {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CF32.");
-    }
-    else if (format == SOAPY_SDR_CS12)
-    {
-        SoapySDR_log(SOAPY_SDR_INFO, "Using format CS12.");
+        bytesPerSample = 8;  // 2 * sizeof(float)
     }
     else if (format == SOAPY_SDR_CS16)
     {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CS16.");
+        bytesPerSample = 4;  // 2 * sizeof(int16_t)
+    }
+    else if (format == SOAPY_SDR_CS12)
+    {
+        SoapySDR_log(SOAPY_SDR_INFO, "Using format CS12.");
+        bytesPerSample = 3;  // packed 12-bit I/Q
     }
     else if (format == SOAPY_SDR_CS8) {
         SoapySDR_log(SOAPY_SDR_INFO, "Using format CS8.");
+        bytesPerSample = 2;  // 2 * sizeof(int8_t)
     }
     else
     {
         throw std::runtime_error(
                 "setupStream invalid format '" + format
-                        + "' -- Only CS8, CS16 and CF32 are supported by SoapyLoopback module.");
+                        + "' -- Only CS8, CS12, CS16 and CF32 are supported by SoapyLoopback module.");
+    }
+
+    // Store format for loopback operations (first stream setup wins)
+    if (_loopbackFormat.empty())
+    {
+        _loopbackFormat = format;
+        _loopbackBytesPerSample = bytesPerSample;
+        SoapySDR_logf(SOAPY_SDR_DEBUG, "Loopback format set to %s (%zu bytes/sample)", format.c_str(), bytesPerSample);
+    }
+    else if (_loopbackFormat != format)
+    {
+        SoapySDR_logf(SOAPY_SDR_WARNING, "Loopback: TX and RX using different formats (%s vs %s). Using %s for loopback.",
+            _loopbackFormat.c_str(), format.c_str(), _loopbackFormat.c_str());
     }
 
     // Parse buffer configuration
@@ -355,8 +373,8 @@ int SoapyLoopback::readStream(
     size_t returnedElems = std::min(bufferedElems, numElems);
 
     // Determine bytes per sample based on loopback mode
-    // In loopback mode we use CF32 (8 bytes), otherwise CS8 (2 bytes)
-    const size_t bytesPerSample = _loopbackEnabled ? 8 : BYTES_PER_SAMPLE;
+    // In loopback mode use the stored format, otherwise CS8 (2 bytes) for synthetic data
+    const size_t bytesPerSample = _loopbackEnabled ? _loopbackBytesPerSample : BYTES_PER_SAMPLE;
 
     // Copy data to user's buffer
     std::memcpy(buff0, _currentBuff, returnedElems * bytesPerSample);
@@ -426,9 +444,8 @@ int SoapyLoopback::acquireReadBuffer(
         buffs[0] = (void *)lbuff.data.data();
         flags = SOAPY_SDR_HAS_TIME;
 
-        // CF32 format: 8 bytes per complex sample
-        const size_t bytesPerSample = 8;
-        size_t numElems = lbuff.data.size() / bytesPerSample;
+        // Use stored bytes per sample for the loopback format
+        size_t numElems = lbuff.data.size() / _loopbackBytesPerSample;
         _loopback_count--;
         return numElems;
     }
@@ -513,11 +530,8 @@ int SoapyLoopback::writeStream(
         return SOAPY_SDR_STREAM_ERROR;
     }
 
-    // For loopback, we pass through the raw bytes regardless of format.
-    // Assume CF32 format (8 bytes per complex sample) which is what Julia uses.
-    // TODO: Track format from setupStream and use correct bytes per sample.
-    const size_t bytesPerSample = 8;  // CF32: 2 * sizeof(float)
-    const size_t numBytes = numElems * bytesPerSample;
+    // Use the stored bytes per sample for the loopback format
+    const size_t numBytes = numElems * _loopbackBytesPerSample;
 
     // Get input buffer
     const char *input = (const char *)buffs[0];

@@ -320,6 +320,10 @@ public:
     size_t _txBufferLength;
     size_t _txNumBuffers;
 
+    // Loopback format tracking
+    std::string _loopbackFormat;  // Store the format for loopback operations
+    size_t _loopbackBytesPerSample;  // Bytes per sample for the loopback format
+
     // Loopback ring buffer (TX writes here, RX reads from here)
     std::mutex _loopback_mutex;
     std::condition_variable _loopback_cond;

@@ -53,6 +53,8 @@ SoapyLoopback::SoapyLoopback(const SoapySDR::Kwargs &args):
     _txActive(false),
     _txBufferLength(DEFAULT_BUFFER_LENGTH),
     _txNumBuffers(DEFAULT_NUM_BUFFERS),
+    _loopbackFormat(""),
+    _loopbackBytesPerSample(8),  // Default to CF32, will be set in setupStream
     _loopback_head(0),
     _loopback_tail(0),
     _loopback_count(0),
