@@ -478,6 +478,13 @@ void SoapyLoopback::releaseReadBuffer(
     SoapySDR::Stream *stream,
     const size_t handle)
 {
+    // In loopback mode, _loopback_count is already decremented in acquireReadBuffer
+    // so we don't need to do anything here
+    if (_loopbackEnabled)
+    {
+        return;
+    }
+
     //TODO this wont handle out of order releases
     _buf_count--;
 }
